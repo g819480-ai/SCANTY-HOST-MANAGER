@@ -6,7 +6,7 @@ const helmet = require("helmet");
 const crypto = require("node:crypto");
 
 const { connectDatabase, getDatabase, closeDatabase } = require("./database");
-const { encryptSession } = require("./security");
+const { encryptSession, decryptSession } = require("./security");
 const { getTemplate } = require("./catalogue");
 
 const {
