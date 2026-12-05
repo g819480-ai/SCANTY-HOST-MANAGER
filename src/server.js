@@ -20,8 +20,7 @@ const app = express();
 
 app.disable("x-powered-by");
 app.use(helmet());
-app.use(express.json({ limit: "30kb" }));
-
+app.use(express.json({ limit: "3mb" }));
 const PORT = Number(process.env.PORT || 10000);
 
 function authenticate(req, res, next) {
