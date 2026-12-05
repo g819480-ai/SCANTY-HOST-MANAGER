@@ -2,25 +2,29 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
+
 const { getDatabase } = require("./database");
 const { decryptSession } = require("./security");
 const { getTemplate } = require("./catalogue");
 
 const BOT_ROOT = process.env.BOT_ROOT || "/opt/scanty/bots";
+
 const running = new Map();
-const restarting = new Set();
+const starting = new Set();
+const restartTimers = new Map();
+
+let shuttingDown = false;
 
 function safeId(id) {
   if (!/^[a-zA-Z0-9_-]{8,100}$/.test(String(id))) {
     throw new Error("Invalid deployment ID");
   }
+
   return String(id);
 }
 
 function appendLog(deploymentId, message) {
-  const db = getDatabase();
-
-  return db.collection("managed_bots").updateOne(
+  return getDatabase().collection("managed_bots").updateOne(
     { deploymentId },
     {
       $push: {
@@ -49,11 +53,20 @@ function setStatus(deploymentId, status, extra = {}) {
   );
 }
 
+function safeCommandEnvironment(directory) {
+  return {
+    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: directory,
+    CI: "true",
+    npm_config_update_notifier: "false"
+  };
+}
+
 function runCommand(command, args, cwd, onOutput) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd,
-      env: process.env,
+      env: safeCommandEnvironment(cwd),
       stdio: ["ignore", "pipe", "pipe"]
     });
 
@@ -63,8 +76,9 @@ function runCommand(command, args, cwd, onOutput) {
     child.on("error", reject);
 
     child.on("close", code => {
-      if (code === 0) resolve();
-      else reject(new Error(`${command} exited with code ${code}`));
+      if (code === 0) return resolve();
+
+      reject(new Error(`${command} exited with code ${code}`));
     });
   });
 }
@@ -89,13 +103,13 @@ async function prepareRepository(record, template, directory) {
         directory
       ],
       BOT_ROOT,
-      message => appendLog(record.deploymentId, message)
+      message => {
+        appendLog(record.deploymentId, message).catch(() => {});
+      }
     );
   }
 
-  const packageFile = path.join(directory, "package.json");
-
-  if (!fs.existsSync(packageFile)) {
+  if (!fs.existsSync(path.join(directory, "package.json"))) {
     throw new Error("Bot repository has no package.json");
   }
 
@@ -103,35 +117,52 @@ async function prepareRepository(record, template, directory) {
     "npm",
     ["install", "--no-audit", "--no-fund"],
     directory,
-    message => appendLog(record.deploymentId, message)
+    message => {
+      appendLog(record.deploymentId, message).catch(() => {});
+    }
   );
 }
 
 async function startBot(deploymentId) {
   deploymentId = safeId(deploymentId);
 
+  if (shuttingDown) {
+    throw new Error("Manager is shutting down");
+  }
+
   if (running.has(deploymentId)) {
     return { status: "already_running" };
   }
 
-  const db = getDatabase();
-  const collection = db.collection("managed_bots");
-
-  const record = await collection.findOne({ deploymentId });
-
-  if (!record) throw new Error("Bot deployment not found");
-
-  const template = getTemplate(record.botId);
-
-  if (!template || template.enabled === false || !template.repository) {
-    throw new Error("This bot template is not enabled");
+  if (starting.has(deploymentId)) {
+    return { status: "provisioning" };
   }
 
-  await setStatus(deploymentId, "provisioning");
-
-  const directory = path.join(BOT_ROOT, deploymentId);
+  starting.add(deploymentId);
 
   try {
+    const collection = getDatabase().collection("managed_bots");
+
+    const record = await collection.findOne({ deploymentId });
+
+    if (!record) {
+      throw new Error("Bot deployment not found");
+    }
+
+    const template = getTemplate(record.botId);
+
+    if (
+      !template ||
+      template.enabled === false ||
+      !template.repository
+    ) {
+      throw new Error("Bot template is unavailable");
+    }
+
+    await setStatus(deploymentId, "provisioning");
+
+    const directory = path.join(BOT_ROOT, deploymentId);
+
     fs.mkdirSync(BOT_ROOT, { recursive: true });
 
     await prepareRepository(record, template, directory);
@@ -143,10 +174,14 @@ async function startBot(deploymentId) {
       return { status: "stopped" };
     }
 
-    const session = decryptSession(record.encryptedSession);
+    const session = decryptSession(latest.encryptedSession);
 
-    const env = {
-      ...process.env,
+    // Never pass manager secrets to bot repositories.
+    const childEnv = {
+      PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+      HOME: directory,
+      NODE_ENV: "production",
+      TZ: "Africa/Accra",
       ...template.extraEnv,
       [template.sessionVariable]: session,
       SCANTY_HOST_DEPLOYMENT_ID: deploymentId
@@ -156,7 +191,7 @@ async function startBot(deploymentId) {
 
     const child = spawn(command, args, {
       cwd: directory,
-      env,
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"]
     });
 
@@ -176,6 +211,8 @@ async function startBot(deploymentId) {
 
     child.on("close", async code => {
       running.delete(deploymentId);
+
+      if (shuttingDown) return;
 
       const current = await collection.findOne({ deploymentId });
 
@@ -209,30 +246,54 @@ async function startBot(deploymentId) {
   } catch (error) {
     await setStatus(deploymentId, "failed", {
       lastError: error.message
-    });
+    }).catch(() => {});
 
-    await appendLog(deploymentId, `Startup failed: ${error.message}`);
+    await appendLog(
+      deploymentId,
+      `Startup failed: ${error.message}`
+    ).catch(() => {});
 
     throw error;
+  } finally {
+    starting.delete(deploymentId);
   }
 }
 
 function scheduleRestart(deploymentId) {
-  if (restarting.has(deploymentId)) return;
+  if (shuttingDown || restartTimers.has(deploymentId)) return;
 
-  restarting.add(deploymentId);
-
-  setTimeout(async () => {
-    restarting.delete(deploymentId);
+  const timer = setTimeout(async () => {
+    restartTimers.delete(deploymentId);
 
     try {
-      const record = await getDatabase()
-        .collection("managed_bots")
-        .findOne({ deploymentId });
+      const collection = getDatabase().collection("managed_bots");
+      const record = await collection.findOne({ deploymentId });
 
-      if (record?.desiredState === "running") {
-        await startBot(deploymentId);
+      if (!record || record.desiredState !== "running") return;
+
+      const attempts = Number(record.restartAttempts || 0);
+
+      if (attempts >= 10) {
+        await setStatus(deploymentId, "failed", {
+          lastError: "Automatic restart limit reached"
+        });
+
+        await appendLog(
+          deploymentId,
+          "Automatic restart stopped after 10 attempts"
+        );
+
+        return;
       }
+
+      await collection.updateOne(
+        { deploymentId },
+        {
+          $inc: { restartAttempts: 1 }
+        }
+      );
+
+      await startBot(deploymentId);
     } catch (error) {
       appendLog(
         deploymentId,
@@ -240,12 +301,20 @@ function scheduleRestart(deploymentId) {
       ).catch(() => {});
     }
   }, 10000);
+
+  restartTimers.set(deploymentId, timer);
 }
 
 async function stopBot(deploymentId) {
   deploymentId = safeId(deploymentId);
 
   const collection = getDatabase().collection("managed_bots");
+
+  const record = await collection.findOne({ deploymentId });
+
+  if (!record) {
+    throw new Error("Bot deployment not found");
+  }
 
   await collection.updateOne(
     { deploymentId },
@@ -258,21 +327,36 @@ async function stopBot(deploymentId) {
     }
   );
 
+  const timer = restartTimers.get(deploymentId);
+
+  if (timer) {
+    clearTimeout(timer);
+    restartTimers.delete(deploymentId);
+  }
+
   const child = running.get(deploymentId);
 
   if (child) {
-    child.kill("SIGTERM");
+    await new Promise(resolve => {
+      const timeout = setTimeout(() => {
+        if (running.get(deploymentId) === child) {
+          child.kill("SIGKILL");
+        }
+        resolve();
+      }, 12000);
 
-    setTimeout(() => {
-      if (running.get(deploymentId) === child) {
-        child.kill("SIGKILL");
-      }
-    }, 10000);
-  } else {
-    await setStatus(deploymentId, "stopped");
+      child.once("close", () => {
+        clearTimeout(timeout);
+        resolve();
+      });
+
+      child.kill("SIGTERM");
+    });
   }
 
-  return { status: "stopping" };
+  await setStatus(deploymentId, "stopped");
+
+  return { status: "stopped" };
 }
 
 async function recoverBots() {
@@ -293,6 +377,14 @@ async function recoverBots() {
 }
 
 function stopAllProcesses() {
+  shuttingDown = true;
+
+  for (const timer of restartTimers.values()) {
+    clearTimeout(timer);
+  }
+
+  restartTimers.clear();
+
   for (const child of running.values()) {
     child.kill("SIGTERM");
   }
