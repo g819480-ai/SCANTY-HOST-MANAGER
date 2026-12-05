@@ -1,0 +1,20 @@
+
+{
+  "name": "scanty-host-manager",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SCANTY HOST production multi-session bot manager",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "engines": {
+    "node": "24.x"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^5.1.0",
+    "helmet": "^8.1.0",
+    "mongodb": "^6.19.0"
+  }
+}
