@@ -5,9 +5,7 @@ const express = require("express");
 const helmet = require("helmet");
 const crypto = require("node:crypto");
 
-const { connectDatabase, getDatabase, closeDatabase } =
-  require("./database");
-
+const { connectDatabase, getDatabase, closeDatabase } = require("./database");
 const { encryptSession } = require("./security");
 const { getTemplate } = require("./catalogue");
 
@@ -55,6 +53,65 @@ function validId(value) {
     /^[a-zA-Z0-9_-]{8,100}$/.test(value);
 }
 
+function validCommand(value) {
+  return typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 200 &&
+    !/[;&|$<>`\\\n\r]/.test(value);
+}
+
+function normalizeBotConfig(botConfig, botId) {
+  if (!botConfig || typeof botConfig !== "object") {
+    return getTemplate(botId);
+  }
+
+  const config = {
+    name: String(botConfig.name || botId).slice(0, 80),
+    repository: String(botConfig.repository || ""),
+    branch: String(botConfig.branch || "main"),
+    buildCommand: String(botConfig.buildCommand || "npm install"),
+    startCommand: String(botConfig.startCommand || ""),
+    sessionVariable: String(botConfig.sessionEnvVar || "SESSION_ID"),
+    extraEnv: botConfig.extraEnv || {}
+  };
+
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(config.repository)) {
+    throw new Error("Invalid repository");
+  }
+
+  if (!/^[A-Za-z0-9_./-]{1,100}$/.test(config.branch)) {
+    throw new Error("Invalid branch");
+  }
+
+  if (!validCommand(config.buildCommand) || !validCommand(config.startCommand)) {
+    throw new Error("Invalid build or start command");
+  }
+
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(config.sessionVariable)) {
+    throw new Error("Invalid session environment variable");
+  }
+
+  if (
+    !config.extraEnv ||
+    typeof config.extraEnv !== "object" ||
+    Array.isArray(config.extraEnv)
+  ) {
+    throw new Error("Invalid environment variables");
+  }
+
+  for (const [key, value] of Object.entries(config.extraEnv)) {
+    if (
+      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ||
+      typeof value !== "string" ||
+      value.length > 20000
+    ) {
+      throw new Error("Invalid environment variable");
+    }
+  }
+
+  return config;
+}
+
 app.get("/health", (req, res) => {
   res.json({
     success: true,
@@ -65,16 +122,15 @@ app.get("/health", (req, res) => {
 
 app.use("/api", authenticate);
 
-/*
- * Create a deployment and start its bot.
- */
+/* CREATE DEPLOYMENT */
 app.post("/api/bots/create", async (req, res) => {
   try {
     const {
       deploymentId,
       userId,
       botId,
-      sessionId
+      sessionId,
+      botConfig
     } = req.body || {};
 
     if (
@@ -92,7 +148,7 @@ app.post("/api/bots/create", async (req, res) => {
       });
     }
 
-    const template = getTemplate(botId);
+    const template = normalizeBotConfig(botConfig, botId);
 
     if (
       !template ||
@@ -106,7 +162,6 @@ app.post("/api/bots/create", async (req, res) => {
     }
 
     const collection = getDatabase().collection("managed_bots");
-
     const existing = await collection.findOne({ deploymentId });
 
     if (existing) {
@@ -137,9 +192,21 @@ app.post("/api/bots/create", async (req, res) => {
       botName: template.name,
       repository: template.repository,
       branch: template.branch,
+
+      templateConfig: {
+        name: template.name,
+        repository: template.repository,
+        branch: template.branch,
+        buildCommand: template.buildCommand || "npm install",
+        startCommand: template.startCommand,
+        sessionVariable: template.sessionVariable,
+        extraEnv: template.extraEnv || {}
+      },
+
       encryptedSession: encryptSession(sessionId.trim()),
       desiredState: "running",
       status: "queued",
+      restartAttempts: 0,
       logs: [],
       createdAt: now,
       updatedAt: now
@@ -157,16 +224,14 @@ app.post("/api/bots/create", async (req, res) => {
   } catch (error) {
     console.error("Create deployment error:", error);
 
-    return res.status(500).json({
+    return res.status(400).json({
       success: false,
-      error: "Unable to create deployment"
+      error: error.message || "Unable to create deployment"
     });
   }
 });
 
-/*
- * Start an existing deployment.
- */
+/* START */
 app.post("/api/bots/:id/start", async (req, res) => {
   try {
     const deploymentId = req.params.id;
@@ -175,17 +240,17 @@ app.post("/api/bots/:id/start", async (req, res) => {
       return res.status(400).json({ success: false });
     }
 
-    const result = await getDatabase()
-      .collection("managed_bots")
-      .updateOne(
-        { deploymentId },
-        {
-          $set: {
-            desiredState: "running",
-            updatedAt: new Date()
-          }
+    const collection = getDatabase().collection("managed_bots");
+
+    const result = await collection.updateOne(
+      { deploymentId },
+      {
+        $set: {
+          desiredState: "running",
+          updatedAt: new Date()
         }
-      );
+      }
+    );
 
     if (!result.matchedCount) {
       return res.status(404).json({
@@ -204,8 +269,6 @@ app.post("/api/bots/:id/start", async (req, res) => {
       status: "starting"
     });
   } catch (error) {
-    console.error(error);
-
     return res.status(500).json({
       success: false,
       error: "Unable to start bot"
@@ -213,9 +276,7 @@ app.post("/api/bots/:id/start", async (req, res) => {
   }
 });
 
-/*
- * Stop an existing deployment.
- */
+/* STOP */
 app.post("/api/bots/:id/stop", async (req, res) => {
   try {
     const result = await stopBot(req.params.id);
@@ -233,9 +294,7 @@ app.post("/api/bots/:id/stop", async (req, res) => {
   }
 });
 
-/*
- * Restart an existing deployment.
- */
+/* RESTART */
 app.post("/api/bots/:id/restart", async (req, res) => {
   try {
     const deploymentId = req.params.id;
@@ -245,7 +304,6 @@ app.post("/api/bots/:id/restart", async (req, res) => {
     }
 
     const collection = getDatabase().collection("managed_bots");
-
     const record = await collection.findOne({ deploymentId });
 
     if (!record) {
@@ -268,11 +326,9 @@ app.post("/api/bots/:id/restart", async (req, res) => {
       }
     );
 
-    setTimeout(() => {
-      startBot(deploymentId).catch(error => {
-        console.error("Restart error:", error.message);
-      });
-    }, 1500);
+    startBot(deploymentId).catch(error => {
+      console.error("Restart error:", error.message);
+    });
 
     return res.status(202).json({
       success: true,
@@ -287,9 +343,7 @@ app.post("/api/bots/:id/restart", async (req, res) => {
   }
 });
 
-/*
- * Get deployment status.
- */
+/* STATUS */
 app.get("/api/bots/:id/status", async (req, res) => {
   try {
     const record = await getDatabase()
@@ -330,9 +384,7 @@ app.get("/api/bots/:id/status", async (req, res) => {
   }
 });
 
-/*
- * Retrieve recent logs.
- */
+/* LOGS */
 app.get("/api/bots/:id/logs", async (req, res) => {
   try {
     const record = await getDatabase()
