@@ -419,6 +419,179 @@ app.get("/api/bots/:id/logs", async (req, res) => {
   }
 });
 
+/* MANAGE DEPLOYMENT */
+app.get("/api/bots/:id/manage", async (req, res) => {
+  try {
+    const deploymentId = req.params.id;
+
+    if (!validId(deploymentId)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid deployment ID"
+      });
+    }
+
+    const record = await getDatabase()
+      .collection("managed_bots")
+      .findOne({ deploymentId });
+
+    if (!record || record.status === "deleted") {
+      return res.status(404).json({
+        success: false,
+        error: "Deployment not found"
+      });
+    }
+
+    const config = record.templateConfig || {};
+    const sessionVariable =
+      config.sessionVariable || "SESSION_ID";
+
+    const session = decryptSession(record.encryptedSession);
+
+    const envVars = [
+      ...Object.entries(config.extraEnv || {}).map(
+        ([key, value]) => ({
+          key,
+          value
+        })
+      ),
+      {
+        key: sessionVariable,
+        value: session
+      }
+    ];
+
+    return res.json({
+      success: true,
+      deploymentId,
+      name: record.botName,
+      sessionKey: sessionVariable,
+      envVars
+    });
+  } catch (error) {
+    console.error("Manage config error:", error);
+
+    return res.status(500).json({
+      success: false,
+      error: "Unable to retrieve deployment configuration"
+    });
+  }
+});
+
+app.post("/api/bots/:id/manage", async (req, res) => {
+  try {
+    const deploymentId = req.params.id;
+    const { envVars } = req.body || {};
+
+    if (!validId(deploymentId) || !Array.isArray(envVars)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid management request"
+      });
+    }
+
+    if (
+      envVars.length > 100 ||
+      envVars.some(item =>
+        !item ||
+        typeof item.key !== "string" ||
+        typeof item.value !== "string" ||
+        !/^[A-Za-z_][A-Za-z0-9_]*$/.test(item.key) ||
+        item.value.length > 20000
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid environment variables"
+      });
+    }
+
+    const keys = envVars.map(item => item.key);
+
+    if (new Set(keys).size !== keys.length) {
+      return res.status(400).json({
+        success: false,
+        error: "Duplicate environment variable keys"
+      });
+    }
+
+    const collection = getDatabase().collection("managed_bots");
+    const record = await collection.findOne({ deploymentId });
+
+    if (!record || record.status === "deleted") {
+      return res.status(404).json({
+        success: false,
+        error: "Deployment not found"
+      });
+    }
+
+    if (
+      ["queued", "provisioning", "stopping"].includes(record.status)
+    ) {
+      return res.status(409).json({
+        success: false,
+        error: "Wait until the current deployment operation finishes"
+      });
+    }
+
+    const config = record.templateConfig || {};
+    const sessionVariable =
+      config.sessionVariable || "SESSION_ID";
+
+    const sessionEntry = envVars.find(
+      item => item.key === sessionVariable
+    );
+
+    if (!sessionEntry || !sessionEntry.value.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: `${sessionVariable} is required`
+      });
+    }
+
+    const extraEnv = {};
+
+    for (const item of envVars) {
+      if (item.key !== sessionVariable) {
+        extraEnv[item.key] = item.value;
+      }
+    }
+
+    await stopBot(deploymentId);
+
+    await collection.updateOne(
+      { deploymentId },
+      {
+        $set: {
+          encryptedSession: encryptSession(sessionEntry.value.trim()),
+          "templateConfig.extraEnv": extraEnv,
+          desiredState: "running",
+          status: "queued",
+          updatedAt: new Date()
+        }
+      }
+    );
+
+    startBot(deploymentId).catch(error => {
+      console.error("Manage restart error:", error.message);
+    });
+
+    return res.status(202).json({
+      success: true,
+      deploymentId,
+      status: "restarting",
+      message: "Configuration saved. Bot is restarting."
+    });
+  } catch (error) {
+    console.error("Manage deployment error:", error);
+
+    return res.status(500).json({
+      success: false,
+      error: error.message || "Unable to update deployment"
+    });
+  }
+});
+
 /* DELETE DEPLOYMENT */
 app.delete("/api/bots/:id", async (req, res) => {
   try {
