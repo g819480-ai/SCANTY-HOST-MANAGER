@@ -419,6 +419,63 @@ app.get("/api/bots/:id/logs", async (req, res) => {
   }
 });
 
+/* DELETE DEPLOYMENT */
+app.delete("/api/bots/:id", async (req, res) => {
+  try {
+    const deploymentId = req.params.id;
+
+    if (!validId(deploymentId)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid deployment ID"
+      });
+    }
+
+    const collection = getDatabase().collection("managed_bots");
+
+    const record = await collection.findOne({ deploymentId });
+
+    if (!record) {
+      return res.status(404).json({
+        success: false,
+        error: "Deployment not found"
+      });
+    }
+
+    // Stop the bot before removing its active credentials.
+    await stopBot(deploymentId);
+
+    await collection.updateOne(
+      { deploymentId },
+      {
+        $set: {
+          desiredState: "stopped",
+          status: "deleted",
+          deletedAt: new Date(),
+          updatedAt: new Date()
+        },
+        $unset: {
+          encryptedSession: ""
+        }
+      }
+    );
+
+    return res.json({
+      success: true,
+      deploymentId,
+      status: "deleted",
+      message: "Deployment deleted successfully"
+    });
+  } catch (error) {
+    console.error("Delete deployment error:", error);
+
+    return res.status(500).json({
+      success: false,
+      error: error.message || "Unable to delete deployment"
+    });
+  }
+});
+
 async function shutdown(signal) {
   console.log(`${signal} received. Shutting down...`);
 
